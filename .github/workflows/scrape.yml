@@ -1,10 +1,8 @@
 name: Actualizar Precios de Metales Diario
 
 on:
-  # Se ejecuta de martes a sábado a las 14:00 UTC (10:00 AM hora de Bolivia)
   schedule:
     - cron: "0 14 * * 2-6"
-  # Permite ejecutarlo manualmente desde la pestaña Actions de GitHub
   workflow_dispatch:
 
 jobs:
@@ -13,17 +11,20 @@ jobs:
 
     steps:
       - name: Descargar código del repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configurar Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
-          node-version: "20"
+          node-version: "24"
 
-      - name: Instalar dependencias
+      - name: Instalar dependencias de sistema para navegador visual
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      - name: Instalar dependencias de Node
         run: npm install
 
-      - name: Ejecutar scraper y guardar en Firebase
+      - name: Ejecutar scraper con pantalla virtual y guardar en Firebase
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-        run: npm start
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" npm start

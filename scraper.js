@@ -11,7 +11,6 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
-// Diccionario exacto: DatasourceId de LME -> Campo en tu mapa leyMineral
 const MAPA_DATASOURCE_IDS = {
   "1b72897c-6a30-480c-a74a-cfc2faaaff16": "alInt", // Aluminium
   "fc09fcde-6438-4834-9221-98da9ed54eea": "cuInt", // Copper
@@ -25,11 +24,13 @@ async function actualizarGeneralDataLME() {
   let browser;
   try {
     browser = await puppeteer.launch({
-      headless: "new",
+      // headless: false funciona gracias a xvfb-run en GitHub Actions y evade mejor Cloudflare
+      headless: false,
       args: [
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        "--window-size=1366,768",
       ],
     });
 
@@ -38,36 +39,44 @@ async function actualizarGeneralDataLME() {
 
     // Interceptar el JSON de 8 elementos
     const promesaJson8Metales = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error("Tiempo de espera agotado esperando el JSON de 8 metales."));
-      }, 35000);
+      const timeout = setTimeout(async () => {
+        const titulo = await page.title().catch(() => "Desconocido");
+        reject(new Error(`Tiempo agotado (60s). Título actual de la página: "${titulo}"`));
+      }, 60000);
 
       page.on("response", async (response) => {
         const url = response.url();
-        if (url.includes("/api/trading-data/metal-block") && response.status() === 200) {
-          try {
-            const json = await response.json();
-            if (Array.isArray(json) && json.length === 8) {
-              clearTimeout(timeout);
-              resolve(json);
+        if (url.includes("/api/trading-data/metal-block")) {
+          console.log(`Respuesta detectada (${response.status()}): ${url.substring(0, 75)}...`);
+          if (response.status() === 200) {
+            try {
+              const json = await response.json();
+              if (Array.isArray(json) && json.length === 8) {
+                clearTimeout(timeout);
+                resolve(json);
+              }
+            } catch (e) {
+              // Ignorar respuestas no JSON
             }
-          } catch (e) {
-            // Ignorar respuestas no JSON
           }
         }
       });
     });
 
-    console.log("Abriendo LME...");
+    console.log("Abriendo LME en navegador virtual...");
     await page.goto("https://www.lme.com/metals/non-ferrous", {
       waitUntil: "domcontentloaded",
-      timeout: 45000,
+      timeout: 60000,
     });
+
+    // Simular interacción humana básica por si Cloudflare muestra el desafío
+    await new Promise((r) => setTimeout(r, 4000));
+    await page.mouse.move(400, 300);
+    await page.mouse.move(650, 450);
 
     const listaCruda = await promesaJson8Metales;
     const metalesMapeados = {};
 
-    // Recorrer el JSON y asignar cada Value según su DatasourceId
     for (const item of listaCruda) {
       const id = (item.DatasourceId || "").toLowerCase();
       const campoFirestore = MAPA_DATASOURCE_IDS[id];
@@ -80,7 +89,6 @@ async function actualizarGeneralDataLME() {
       }
     }
 
-    // Verificar que los 6 metales se hayan extraído correctamente
     const llavesEsperadas = Object.values(MAPA_DATASOURCE_IDS);
     const faltantes = llavesEsperadas.filter((k) => metalesMapeados[k] === undefined);
 
@@ -88,7 +96,6 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
-    // Obtener el documento de la colección 'generalData'
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -96,13 +103,11 @@ async function actualizarGeneralDataLME() {
 
     const docRef = snapshot.docs[0].ref;
 
-    // Preparar actualización parcial usando notación de puntos y tipo Double nativo
     const actualizacionParcial = {};
     for (const [clave, valor] of Object.entries(metalesMapeados)) {
       actualizacionParcial[`leyMineral.${clave}`] = new admin.firestore.Double(valor);
     }
 
-    // Actualizar únicamente esos 6 campos dentro del mapa leyMineral
     await docRef.update(actualizacionParcial);
 
     console.log(`Documento ${docRef.id} actualizado con éxito:`, metalesMapeados);
