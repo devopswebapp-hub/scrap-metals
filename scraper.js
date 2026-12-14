@@ -1,5 +1,4 @@
 const admin = require("firebase-admin");
-const { Double } = require("@google-cloud/firestore");
 const puppeteer = require("puppeteer-extra");
 const StealthPlugin = require("puppeteer-extra-plugin-stealth");
 
@@ -55,7 +54,7 @@ async function actualizarGeneralDataLME() {
     });
 
     console.log("Abriendo LME en navegador virtual...");
-    await page.goto("https://www.lme.com/metals/non-ferrous", {
+    await page.goto("https://lme.com", {
       waitUntil: "networkidle2",
       timeout: 60000,
     });
@@ -113,7 +112,7 @@ async function actualizarGeneralDataLME() {
     const docRef = snapshot.docs[0].ref;
     const actualizacionParcial = {};
     for (const [clave, valor] of Object.entries(metalesMapeados)) {
-      actualizacionParcial[`leyMineral.${clave}`] = new Double(valor);
+      actualizacionParcial[`leyMineral.${clave}`] = Number(valor);
     }
 
     await docRef.update(actualizacionParcial);
