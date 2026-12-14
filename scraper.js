@@ -38,8 +38,13 @@ async function actualizarGeneralDataLME() {
 
     let json8Metales = null;
 
+    // 1. Escuchar TODAS las respuestas de red desde el primer milisegundo
     page.on("response", async (response) => {
       const url = response.url();
+      if (url.includes("/api/")) {
+        console.log(`API detectada (${response.status()}): ${url}`);
+      }
+
       if (url.includes("metal-block") && response.status() === 200) {
         try {
           const json = await response.json();
@@ -54,26 +59,31 @@ async function actualizarGeneralDataLME() {
     });
 
     console.log("Abriendo LME en navegador virtual...");
-    await page.goto("https://lme.com", {
+    await page.goto("https://www.lme.com/metals/non-ferrous", {
       waitUntil: "networkidle2",
       timeout: 60000,
     });
 
+    // 2. Si aún no llegó el JSON, intentar aceptar cookies y hacer scroll para disparar lazy-load
     if (!json8Metales) {
       console.log("Esperando carga dinámica y haciendo scroll...");
       try {
+        // Intentar cerrar banner de cookies si bloquea scripts
         const botonCookies = await page.$("#onetrust-accept-btn-handler");
         if (botonCookies) {
           await botonCookies.click();
+          console.log("Banner de cookies aceptado.");
         }
       } catch (e) {}
 
+      // Hacer scroll progresivo por la página
       await page.evaluate(async () => {
         window.scrollBy(0, 500);
         await new Promise((r) => setTimeout(r, 1500));
         window.scrollBy(0, 800);
       });
 
+      // Esperar hasta 25 segundos más verificando cada segundo si ya llegó el JSON
       for (let i = 0; i < 25; i++) {
         if (json8Metales) break;
         await new Promise((r) => setTimeout(r, 1000));
@@ -84,6 +94,7 @@ async function actualizarGeneralDataLME() {
       throw new Error("La página cargó pero no se capturó el JSON de 8 metales.");
     }
 
+    // 3. Mapear los 6 metales por DatasourceId
     const metalesMapeados = {};
     for (const item of json8Metales) {
       const id = (item.DatasourceId || "").toLowerCase();
@@ -104,6 +115,7 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
+    // 4. Actualizar Firebase Firestore
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
