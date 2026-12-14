@@ -1,0 +1,29 @@
+name: Actualizar Precios de Metales Diario
+
+on:
+  # Se ejecuta de martes a sábado a las 14:00 UTC (10:00 AM hora de Bolivia)
+  schedule:
+    - cron: "0 14 * * 2-6"
+  # Permite ejecutarlo manualmente desde la pestaña Actions de GitHub
+  workflow_dispatch:
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Instalar dependencias
+        run: npm install
+
+      - name: Ejecutar scraper y guardar en Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: npm start

@@ -1,0 +1,13 @@
+{
+  "name": "lme-scraper-firebase",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node scraper.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^12.0.0",
+    "puppeteer": "^22.0.0",
+    "puppeteer-extra": "^3.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2"
+  }
+}
