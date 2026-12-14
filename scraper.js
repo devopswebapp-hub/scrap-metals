@@ -24,7 +24,6 @@ async function actualizarGeneralDataLME() {
   let browser;
   try {
     browser = await puppeteer.launch({
-      // headless: false funciona gracias a xvfb-run en GitHub Actions y evade mejor Cloudflare
       headless: false,
       args: [
         "--no-sandbox",
@@ -37,47 +36,67 @@ async function actualizarGeneralDataLME() {
     const page = await browser.newPage();
     await page.setViewport({ width: 1366, height: 768 });
 
-    // Interceptar el JSON de 8 elementos
-    const promesaJson8Metales = new Promise((resolve, reject) => {
-      const timeout = setTimeout(async () => {
-        const titulo = await page.title().catch(() => "Desconocido");
-        reject(new Error(`Tiempo agotado (60s). Título actual de la página: "${titulo}"`));
-      }, 60000);
+    let json8Metales = null;
 
-      page.on("response", async (response) => {
-        const url = response.url();
-        if (url.includes("/api/trading-data/metal-block")) {
-          console.log(`Respuesta detectada (${response.status()}): ${url.substring(0, 75)}...`);
-          if (response.status() === 200) {
-            try {
-              const json = await response.json();
-              if (Array.isArray(json) && json.length === 8) {
-                clearTimeout(timeout);
-                resolve(json);
-              }
-            } catch (e) {
-              // Ignorar respuestas no JSON
-            }
+    // 1. Escuchar TODAS las respuestas de red desde el primer milisegundo
+    page.on("response", async (response) => {
+      const url = response.url();
+      if (url.includes("/api/")) {
+        console.log(`API detectada (${response.status()}): ${url}`);
+      }
+
+      if (url.includes("metal-block") && response.status() === 200) {
+        try {
+          const json = await response.json();
+          if (Array.isArray(json) && json.length === 8) {
+            console.log("¡JSON de 8 metales capturado correctamente!");
+            json8Metales = json;
           }
+        } catch (e) {
+          // Ignorar si no es JSON
         }
-      });
+      }
     });
 
     console.log("Abriendo LME en navegador virtual...");
     await page.goto("https://www.lme.com/metals/non-ferrous", {
-      waitUntil: "domcontentloaded",
+      waitUntil: "networkidle2",
       timeout: 60000,
     });
 
-    // Simular interacción humana básica por si Cloudflare muestra el desafío
-    await new Promise((r) => setTimeout(r, 4000));
-    await page.mouse.move(400, 300);
-    await page.mouse.move(650, 450);
+    // 2. Si aún no llegó el JSON, intentar aceptar cookies y hacer scroll para disparar lazy-load
+    if (!json8Metales) {
+      console.log("Esperando carga dinámica y haciendo scroll...");
+      try {
+        // Intentar cerrar banner de cookies si bloquea scripts
+        const botonCookies = await page.$("#onetrust-accept-btn-handler");
+        if (botonCookies) {
+          await botonCookies.click();
+          console.log("Banner de cookies aceptado.");
+        }
+      } catch (e) {}
 
-    const listaCruda = await promesaJson8Metales;
+      // Hacer scroll progresivo por la página
+      await page.evaluate(async () => {
+        window.scrollBy(0, 500);
+        await new Promise((r) => setTimeout(r, 1500));
+        window.scrollBy(0, 800);
+      });
+
+      // Esperar hasta 25 segundos más verificando cada segundo si ya llegó el JSON
+      for (let i = 0; i < 25; i++) {
+        if (json8Metales) break;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+
+    if (!json8Metales) {
+      throw new Error("La página cargó pero no se capturó el JSON de 8 metales.");
+    }
+
+    // 3. Mapear los 6 metales por DatasourceId
     const metalesMapeados = {};
-
-    for (const item of listaCruda) {
+    for (const item of json8Metales) {
       const id = (item.DatasourceId || "").toLowerCase();
       const campoFirestore = MAPA_DATASOURCE_IDS[id];
 
@@ -96,20 +115,19 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
+    // 4. Actualizar Firebase Firestore
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
     }
 
     const docRef = snapshot.docs[0].ref;
-
     const actualizacionParcial = {};
     for (const [clave, valor] of Object.entries(metalesMapeados)) {
       actualizacionParcial[`leyMineral.${clave}`] = new admin.firestore.Double(valor);
     }
 
     await docRef.update(actualizacionParcial);
-
     console.log(`Documento ${docRef.id} actualizado con éxito:`, metalesMapeados);
   } catch (error) {
     console.error("Error en el proceso:", error);
