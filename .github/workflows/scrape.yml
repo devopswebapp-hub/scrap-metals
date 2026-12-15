@@ -2,7 +2,7 @@ name: Actualizar Precios de Metales Diario
 
 on:
   schedule:
-    - cron: "0 14 * * 2-6"
+    - cron: "33 13 * * 2-6"
   workflow_dispatch:
 
 jobs:
