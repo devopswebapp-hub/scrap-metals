@@ -1,0 +1,31 @@
+name: Actualizar Precios Oro y Plata LBMA
+
+on:
+  schedule:
+    # 16:35 UTC = 12:35 PM hora de Bolivia (lunes a viernes)
+    - cron: "35 16 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  scrape-lbma:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v5
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Instalar dependencias de sistema para navegador visual
+        run: sudo apt-get update && sudo-apt-get install -y xvfb
+
+      - name: Instalar dependencias de Node
+        run: npm install
+
+      - name: Ejecutar scraper LBMA y guardar en Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" node scraper-lbma.js

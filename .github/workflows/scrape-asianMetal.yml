@@ -1,0 +1,41 @@
+# Nombre del flujo que aparecerá en la pestaña "Actions" de tu repositorio
+name: Actualizar Wolframio Asian Metal Diario
+
+on:
+  # Programación automática:
+  # 34 16 * * 1-5 -> 16:34 UTC = 12:34 PM hora de Bolivia (UTC-4), de lunes a viernes (1-5)
+  schedule:
+    - cron: "34 16 * * 1-5"
+
+  # Permite ejecutar este flujo manualmente desde la pestaña Actions con el botón "Run workflow"
+  workflow_dispatch:
+
+jobs:
+  scrape-asianmetal:
+    # Sistema operativo virtual donde correrá el scraper
+    runs-on: ubuntu-latest
+
+    steps:
+      # Paso 1: Descarga los archivos de tu repositorio en el servidor virtual
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v5
+
+      # Paso 2: Configura el entorno de ejecución de Node.js 24
+      - name: Configurar Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      # Paso 3: Instala xvfb para simular una pantalla física y evitar bloqueos de modo headless
+      - name: Instalar dependencias de sistema para navegador visual
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      # Paso 4: Instala puppeteer, puppeteer-extra, stealth y firebase-admin definidos en package.json
+      - name: Instalar dependencias de Node
+        run: npm install
+
+      # Paso 5: Ejecuta el script dentro de la pantalla virtual inyectando la clave privada de Firebase
+      - name: Ejecutar scraper Asian Metal y guardar en Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" node scraper-asianMetal.js
