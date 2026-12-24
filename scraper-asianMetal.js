@@ -3,35 +3,32 @@
  * SCRAPER DE WOLFRAMIO CONCENTRADO (ASIAN METAL) -> FIREBASE FIRESTORE
  * ============================================================================
  * Objetivo:
- *  1. Abrir la versión de escritorio de Asian Metal en inglés.
- *  2. Gestionar posibles bloqueos, ventanas emergentes o banners de cookies.
- *  3. Localizar en la tabla principal la fila "Tungsten Ore - WO3 55%min EXW China".
- *  4. Extraer su cotización diaria ("Latest Average", ej. 337,500) y convertirla a número.
- *  5. Actualizar únicamente el campo `leyMineral.woInt` en la colección `generalData`.
+ *  1. Abrir https://www.asianmetal.com/indexEn.shtml?pc=1 sin bloqueos.
+ *  2. Localizar el bloque que contiene "Tungsten Ore" y "WO3 55%min" (en <li>, <div> o <td>).
+ *  3. Extraer su cotización diaria ("Latest Average", ej. "337,500" RMB/mt).
+ *  4. Consultar el tipo de cambio diario USD -> CNY (RMB) y convertirlo a USD/tm.
+ *  5. Actualizar únicamente `leyMineral.woInt` en la colección `generalData`.
  */
 
 const admin = require("firebase-admin");
 const puppeteer = require("puppeteer-extra");
 const StealthPlugin = require("puppeteer-extra-plugin-stealth");
 
-// Activamos el modo sigilo (Stealth) para evitar bloqueos anti-bot básicos
 puppeteer.use(StealthPlugin());
 
-// Inicializamos la conexión con Firebase usando el secreto de GitHub Actions
+// Inicializar Firebase Admin con el secreto configurado en GitHub Actions
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
 });
 
 const db = admin.firestore();
-
-// URL objetivo (versión PC en inglés donde se renderiza la tabla de precios)
 const TARGET_URL = "https://www.asianmetal.com/indexEn.shtml?pc=1";
 
 /**
- * Función auxiliar: Limpia el texto extraído de la celda HTML (ej. "337,500" -> 337500)
- * @param {string} textoCrudo - Cadena extraída del <td> de la tabla
- * @returns {number|null} - Valor numérico limpio o null si no es válido
+ * Limpia el texto extraído de la web (ej. "337,500" -> 337500)
+ * @param {string} textoCrudo
+ * @returns {number|null}
  */
 function limpiarValorNumerico(textoCrudo) {
   if (!textoCrudo) return null;
@@ -41,12 +38,11 @@ function limpiarValorNumerico(textoCrudo) {
 }
 
 /**
- * Obtiene el tipo de cambio oficial diario de USD a CNY (RMB)
- * utilizando dos APIs públicas gratuitas (principal + respaldo).
- * @returns {Promise<number>} - Cantidad de yuanes (CNY/RMB) por 1 USD (ej. 6.71)
+ * Obtiene el tipo de cambio oficial diario de 1 USD a CNY (RMB)
+ * @returns {Promise<number>} Ej: 6.71
  */
 async function obtenerTipoCambioUsdCny() {
-  // 1. Fuente principal: Frankfurter (datos del Banco Central Europeo, sin API key)
+  // 1. Fuente principal: Frankfurter (Banco Central Europeo, sin API key)
   try {
     const resp = await fetch("https://frankfurter.app");
     if (resp.ok) {
@@ -59,7 +55,7 @@ async function obtenerTipoCambioUsdCny() {
     console.warn("Fallo en fuente principal de divisas, probando respaldo...");
   }
 
-  // 2. Fuente de respaldo: Open ExchangeRate-API (gratuita, sin API key)
+  // 2. Fuente de respaldo: Open ExchangeRate-API
   const respBackup = await fetch("https://er-api.com");
   if (!respBackup.ok) {
     throw new Error("No se pudo obtener el tipo de cambio USD/CNY de ninguna API.");
@@ -72,16 +68,13 @@ async function obtenerTipoCambioUsdCny() {
   return Number(dataBackup.rates.CNY);
 }
 
-
 /**
- * Función auxiliar: Intenta cerrar cualquier banner de cookies o modal publicitario
- * que pueda cubrir la página al cargar.
- * @param {import('puppeteer').Page} page - Instancia de la página activa
+ * Cierra posibles banners de cookies o ventanas emergentes
+ * @param {import('puppeteer').Page} page
  */
 async function manejarCookiesYModales(page) {
   try {
     await page.evaluate(() => {
-      // Buscamos botones comunes de aceptación de cookies o cierre de popups
       const selectores = [
         "#onetrust-accept-btn-handler",
         ".cc-btn.cc-dismiss",
@@ -96,20 +89,15 @@ async function manejarCookiesYModales(page) {
       }
     });
   } catch (error) {
-    // Si no existen banners, continuamos sin interrumpir el flujo
+    // Ignorar si no existen banners
   }
 }
 
-/**
- * Función principal: Ejecuta el navegador, extrae el precio de Tungsten Ore
- * y actualiza el documento en Firestore.
- */
 async function actualizarWolframAsianMetal() {
   let browser;
   let exitCode = 0;
 
   try {
-    // 1. Lanzar navegador en modo visual (requiere xvfb-run en Linux/GitHub Actions)
     browser = await puppeteer.launch({
       headless: false,
       args: [
@@ -123,12 +111,10 @@ async function actualizarWolframAsianMetal() {
     const page = await browser.newPage();
     await page.setViewport({ width: 1366, height: 768 });
 
-    let precioWolfram = null;
-    let detalleFilaEncontrada = null;
+    let precioWolframRMB = null;
 
-    // 2. Sistema de reintentos (hasta 3 intentos por si la web tarda en responder)
     for (let intento = 1; intento <= 3; intento++) {
-      if (precioWolfram !== null) break;
+      if (precioWolframRMB !== null) break;
 
       console.log(`Intento ${intento}/3: Navegando a ${TARGET_URL} ...`);
       if (intento === 1) {
@@ -140,81 +126,102 @@ async function actualizarWolframAsianMetal() {
         await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
       }
 
-      // Esperamos 5 segundos a que carguen las tablas dinámicas de Asian Metal
-      await new Promise((r) => setTimeout(r, 5000));
-
-      // 3. Validar y cerrar cookies/modales si aparecen
+      // Esperamos 6 segundos a que terminen de cargar los scripts de cotizaciones
+      await new Promise((r) => setTimeout(r, 6000));
       await manejarCookiesYModales(page);
 
-      // Simulamos desplazamiento suave para asegurar que todo el DOM esté renderizado
+      // Scroll suave para asegurar renderizado completo
       await page.mouse.move(400, 300);
-      await page.evaluate(() => window.scrollBy(0, 500));
+      await page.evaluate(() => window.scrollBy(0, 600));
       await new Promise((r) => setTimeout(r, 2000));
 
-      // 4. Buscar en el DOM la fila (<tr>) correspondiente a Tungsten Ore
+      // Buscar el elemento exacto en el DOM (funciona con <li>, <div>, <td> o <span>)
       const resultadoDom = await page.evaluate(() => {
-        const filas = Array.from(document.querySelectorAll("tr"));
+        // Buscamos todos los nodos hoja o contenedores pequeños que contengan el texto clave
+        const candidatos = Array.from(document.querySelectorAll("li, td, div, span, p"));
 
-        for (const fila of filas) {
-          const textoFila = fila.innerText || "";
+        for (const el of candidatos) {
+          const texto = (el.innerText || "").trim();
 
-          // Filtramos exactamente la fila del concentrado de wolframio
+          // Verificamos que sea el nodo específico del ítem (evitando contenedores gigantes como <body>)
           if (
-            textoFila.includes("Tungsten Ore") &&
-            textoFila.includes("WO3 55%min")
+            texto.includes("Tungsten Ore") &&
+            texto.includes("WO3 55%min") &&
+            texto.length < 150
           ) {
-            const celdas = Array.from(fila.querySelectorAll("td, th")).map((td) =>
-              td.innerText.trim()
-            );
+            // Caso A: El valor está en el hermano inmediato siguiente (ej. <li>Item</li><li>337,500</li>)
+            let siguiente = el.nextElementSibling;
+            if (siguiente && siguiente.innerText) {
+              const txtSig = siguiente.innerText.trim();
+              if (/^[\d,.]+$/.test(txtSig)) {
+                return { descripcion: texto.replace(/\s+/g, " "), valorCrudo: txtSig };
+              }
+            }
 
-            // Estructura esperada de celdas:
-            // [0]: "Tungsten Ore - WO3 55%min EXW China RMB/mt 65-basis 2026-12-23"
-            // [1]: "337,500" (Latest Average)
-            if (celdas.length >= 2) {
-              return {
-                itemDescripcion: celdas[0].replace(/\s+/g, " "),
-                valorCrudo: celdas[1],
-              };
+            // Caso B: El padre contiene varios hijos (ej. <ul><li>Item</li><li>337,500</li>...</ul>)
+            if (el.parentElement) {
+              const hijos = Array.from(el.parentElement.children).map((c) =>
+                c.innerText.trim()
+              );
+              const idx = hijos.findIndex(
+                (t) => t.includes("Tungsten Ore") && t.includes("WO3 55%min")
+              );
+              if (idx !== -1 && hijos[idx + 1]) {
+                return {
+                  descripcion: hijos[idx].replace(/\s+/g, " "),
+                  valorCrudo: hijos[idx + 1],
+                };
+              }
             }
           }
         }
+
+        // Caso C (Respaldo por texto plano de toda la página):
+        // En el texto renderizado aparece: "Tungsten Ore - WO3 55%min EXW China RMB/mt 65-basis 2026-12-23\n337,500"
+        const textoCompleto = document.body.innerText || "";
+        const match = textoCompleto.match(
+          /Tungsten Ore[^\n]*WO3 55%min[^\n]*\n+\s*([\d,]+(?:\.\d+)?)/i
+        );
+        if (match && match[1]) {
+          return {
+            descripcion: "Tungsten Ore - WO3 55%min (Extraído por patrón de texto)",
+            valorCrudo: match[1],
+          };
+        }
+
         return null;
       });
 
       if (resultadoDom && resultadoDom.valorCrudo) {
         const valorLimpio = limpiarValorNumerico(resultadoDom.valorCrudo);
-        if (valorLimpio !== null && valorLimpio > 0) {
-          precioWolfram = valorLimpio;
-          detalleFilaEncontrada = resultadoDom;
+        if (valorLimpio !== null && valorLimpio > 1000) {
+          precioWolframRMB = valorLimpio;
           console.log(
-            `¡Dato capturado! Fila: "${detalleFilaEncontrada.itemDescripcion}" -> Valor: ${precioWolfram}`
+            `¡Dato capturado! "${resultadoDom.descripcion}" -> ${precioWolframRMB} RMB/tm`
           );
           break;
         }
       }
 
       const tituloPagina = await page.title().catch(() => "Desconocido");
-      console.log(
-        `Intento ${intento} sin éxito. Título actual de la página: "${tituloPagina}"`
-      );
+      console.log(`Intento ${intento} sin éxito. Título: "${tituloPagina}"`);
     }
 
-    // Validación de seguridad: si tras 3 intentos no se obtuvo el precio, abortamos sin tocar Firebase
-    if (precioWolfram === null) {
+    if (precioWolframRMB === null) {
       throw new Error(
         "No se pudo extraer el precio de 'Tungsten Ore - WO3 55%min' tras 3 intentos."
       );
     }
 
-    // 5. Obtener tipo de cambio del día y convertir de RMB/tm a USD/tm
+    // Convertir de RMB/tm a USD/tm usando el tipo de cambio del día
     const tasaUsdCny = await obtenerTipoCambioUsdCny();
-    const precioWolframUSD = Number((precioWolfram / tasaUsdCny).toFixed(2));
+    const precioWolframUSD = Number((precioWolframRMB / tasaUsdCny).toFixed(2));
 
     console.log(
-      `Conversión diaria: ${precioWolfram} RMB/tm ÷ ${tasaUsdCny} CNY/USD = ${precioWolframUSD} USD/tm`
+      `Conversión diaria: ${precioWolframRMB} RMB/tm ÷ ${tasaUsdCny} CNY/USD = ${precioWolframUSD} USD/tm`
     );
 
-    // 6. Localizar el documento en 'generalData' y actualizar solo 'leyMineral.woInt'
+    // Actualizar únicamente 'leyMineral.woInt' en Firestore
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -226,20 +233,15 @@ async function actualizarWolframAsianMetal() {
     });
 
     console.log(
-      `Documento ${docRef.id} actualizado correctamente -> leyMineral.woInt = ${precioWolframUSD} USD/tm`
+      `Documento ${docRef.id} actualizado con éxito -> leyMineral.woInt = ${precioWolframUSD} USD/tm`
     );
-
   } catch (error) {
     console.error("Error en el proceso de Asian Metal:", error);
     exitCode = 1;
   } finally {
-    // 7. Cierre ordenado del navegador antes de finalizar el proceso en GitHub Actions
-    if (browser) {
-      await browser.close();
-    }
+    if (browser) await browser.close();
     process.exit(exitCode);
   }
 }
 
-// Ejecución del script
 actualizarWolframAsianMetal();
