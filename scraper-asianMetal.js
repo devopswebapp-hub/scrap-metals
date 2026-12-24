@@ -42,7 +42,7 @@ function limpiarValorNumerico(textoCrudo) {
  * @returns {Promise<number>} Ej: 6.71
  */
 async function obtenerTipoCambioUsdCny() {
-  // 1. Fuente principal: Frankfurter (Banco Central Europeo, sin API key)
+  // 1. Fuente principal: API oficial de Frankfurter (Banco Central Europeo)
   try {
     const resp = await fetch("https://frankfurter.app");
     if (resp.ok) {
@@ -55,7 +55,7 @@ async function obtenerTipoCambioUsdCny() {
     console.warn("Fallo en fuente principal de divisas, probando respaldo...");
   }
 
-  // 2. Fuente de respaldo: Open ExchangeRate-API
+  // 2. Fuente de respaldo: Open ExchangeRate-API (endpoint JSON v6)
   const respBackup = await fetch("https://er-api.com");
   if (!respBackup.ok) {
     throw new Error("No se pudo obtener el tipo de cambio USD/CNY de ninguna API.");
@@ -67,6 +67,7 @@ async function obtenerTipoCambioUsdCny() {
 
   return Number(dataBackup.rates.CNY);
 }
+
 
 /**
  * Cierra posibles banners de cookies o ventanas emergentes
