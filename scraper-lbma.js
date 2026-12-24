@@ -49,9 +49,9 @@ async function actualizarLBMA() {
     for (let intento = 1; intento <= 3; intento++) {
       if (todayJson) break;
 
-      console.log(`Intento ${intento}/3: Cargando https://lbma.org.uk ...`);
+      console.log(`Intento ${intento}/3: Cargando https://www.lbma.org.uk/ ...`);
       if (intento === 1) {
-        await page.goto("https://lbma.org.uk", {
+        await page.goto("https://www.lbma.org.uk/", {
           waitUntil: "domcontentloaded",
           timeout: 60000,
         });
