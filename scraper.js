@@ -20,6 +20,8 @@ const MAPA_DATASOURCE_IDS = {
   "1dcd0785-8af8-4df3-aae0-084e9a686654": "snInt", // Tin
 };
 
+const TARGET_URL = "https://www.lme.com/metals/non-ferrous";
+
 async function actualizarGeneralDataLME() {
   let browser;
   let exitCode = 0;
@@ -40,7 +42,6 @@ async function actualizarGeneralDataLME() {
 
     let json8Metales = null;
 
-    // Escuchar respuestas de la API en todo momento
     page.on("response", async (response) => {
       const url = response.url();
       if (url.includes("metal-block")) {
@@ -59,13 +60,12 @@ async function actualizarGeneralDataLME() {
       }
     });
 
-    // Hasta 3 intentos (carga inicial + hasta 2 recargas si Cloudflare o lazy-load retrasan la API)
     for (let intento = 1; intento <= 3; intento++) {
       if (json8Metales) break;
 
-      console.log(`Intento ${intento}/3: Cargando https://lme.com ...`);
+      console.log(`Intento ${intento}/3: Cargando ${TARGET_URL} ...`);
       if (intento === 1) {
-        await page.goto("https://lme.com", {
+        await page.goto(TARGET_URL, {
           waitUntil: "domcontentloaded",
           timeout: 60000,
         });
@@ -73,7 +73,6 @@ async function actualizarGeneralDataLME() {
         await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
       }
 
-      // Esperar unos segundos y aceptar cookies si aparecen
       await new Promise((r) => setTimeout(r, 5000));
       try {
         const botonCookies = await page.$("#onetrust-accept-btn-handler");
@@ -84,7 +83,6 @@ async function actualizarGeneralDataLME() {
         }
       } catch (e) {}
 
-      // Hacer scroll suave y mover el ratón para activar scripts diferidos
       await page.mouse.move(300, 300);
       await page.evaluate(async () => {
         window.scrollBy(0, 400);
@@ -92,7 +90,6 @@ async function actualizarGeneralDataLME() {
         window.scrollBy(0, 700);
       });
 
-      // Esperar hasta 20 segundos en este intento a que llegue el JSON
       for (let seg = 0; seg < 20; seg++) {
         if (json8Metales) break;
         await new Promise((r) => setTimeout(r, 1000));
@@ -108,7 +105,6 @@ async function actualizarGeneralDataLME() {
       throw new Error("No se capturó el JSON de 8 metales tras 3 intentos.");
     }
 
-    // Mapear los 6 metales por DatasourceId
     const metalesMapeados = {};
     for (const item of json8Metales) {
       const id = (item.DatasourceId || "").toLowerCase();
@@ -129,7 +125,6 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
-    // Actualizar Firebase Firestore
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -150,7 +145,6 @@ async function actualizarGeneralDataLME() {
     if (browser) {
       await browser.close();
     }
-    // Salir limpiamente después de cerrar el navegador para evitar el error de xvfb-run
     process.exit(exitCode);
   }
 }
