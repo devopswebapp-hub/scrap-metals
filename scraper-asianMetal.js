@@ -39,23 +39,36 @@ function limpiarValorNumerico(textoCrudo) {
 
 /**
  * Obtiene el tipo de cambio oficial diario de 1 USD a CNY (RMB)
- * @returns {Promise<number>} Ej: 6.71
+ * adaptado al formato de array de objetos de https://api.frankfurter.dev/v2/rates
+ * @returns {Promise<number>} Ej: 6.7000
  */
 async function obtenerTipoCambioUsdCny() {
-  // 1. Fuente principal: API oficial de Frankfurter (Banco Central Europeo)
+  // 1. Fuente principal: Frankfurter v2 (devuelve un array de objetos [{ base, quote, rate }, ...])
   try {
-    const resp = await fetch("https://frankfurter.app");
+    const resp = await fetch("https://frankfurter.dev");
     if (resp.ok) {
-      const data = await resp.json();
-      if (data && data.rates && data.rates.CNY) {
-        return Number(data.rates.CNY);
+      const lista = await resp.json();
+      if (Array.isArray(lista) && lista.length > 0) {
+        // Caso A: La API devuelve directamente base="USD" y quote="CNY"
+        const directo = lista.find((r) => r.base === "USD" && r.quote === "CNY");
+        if (directo && directo.rate) {
+          return Number(directo.rate);
+        }
+
+        // Caso B: La API devuelve base="EUR" para todas las monedas (cálculo cruzado: CNY / USD)
+        const eurCny = lista.find((r) => r.base === "EUR" && r.quote === "CNY");
+        const eurUsd = lista.find((r) => r.base === "EUR" && r.quote === "USD");
+        if (eurCny && eurUsd && eurCny.rate && eurUsd.rate) {
+          const tasaCruzada = Number(eurCny.rate) / Number(eurUsd.rate);
+          return Number(tasaCruzada.toFixed(6));
+        }
       }
     }
   } catch (e) {
-    console.warn("Fallo en fuente principal de divisas, probando respaldo...");
+    console.warn("Fallo en Frankfurter v2, probando respaldo...");
   }
 
-  // 2. Fuente de respaldo: Open ExchangeRate-API (endpoint JSON v6)
+  // 2. Fuente de respaldo: Open ExchangeRate-API
   const respBackup = await fetch("https://er-api.com");
   if (!respBackup.ok) {
     throw new Error("No se pudo obtener el tipo de cambio USD/CNY de ninguna API.");
