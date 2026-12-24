@@ -1,0 +1,41 @@
+# Nombre visible en la pestaña "Actions" de GitHub
+name: Actualizar Antimonio Shanghai Diario
+
+on:
+  # Programación automática:
+  # 36 16 * * 1-5 -> 16:36 UTC = 12:36 PM hora de Bolivia (UTC-4), de lunes a viernes (1-5)
+  schedule:
+    - cron: "36 16 * * 1-5"
+
+  # Permite ejecutar este workflow manualmente con el botón "Run workflow"
+  workflow_dispatch:
+
+jobs:
+  scrape-shanghai:
+    # Servidor virtual Ubuntu donde se ejecutará el scraper
+    runs-on: ubuntu-latest
+
+    steps:
+      # Paso 1: Descargar los archivos del repositorio
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v5
+
+      # Paso 2: Configurar Node.js 24
+      - name: Configurar Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      # Paso 3: Instalar pantalla virtual xvfb para ejecutar Chrome sin bloqueo headless
+      - name: Instalar dependencias de sistema para navegador visual
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      # Paso 4: Instalar paquetes definidos en package.json
+      - name: Instalar dependencias de Node
+        run: npm install
+
+      # Paso 5: Ejecutar scraper-shanghai.js inyectando el secreto de Firebase
+      - name: Ejecutar scraper Shanghai y guardar en Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" node scraper-shanghai.js
