@@ -1,3 +1,15 @@
+/**
+ * ============================================================================
+ * SCRAPER DE METALES NO FERROSOS (LME) -> FIREBASE FIRESTORE
+ * ============================================================================
+ * Objetivo:
+ *  1. Abrir https://www.lme.com/metals/non-ferrous con Puppeteer Stealth + xvfb.
+ *  2. Esperar de forma pasiva a que Cloudflare resuelva "Just a moment..." sin
+ *     recargar la página a mitad del desafío.
+ *  3. Interceptar automáticamente la respuesta JSON de 8 metales de la página.
+ *  4. Actualizar únicamente los 6 metales en `generalData` -> `leyMineral`.
+ */
+
 const admin = require("firebase-admin");
 const puppeteer = require("puppeteer-extra");
 const StealthPlugin = require("puppeteer-extra-plugin-stealth");
@@ -11,6 +23,7 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
+// Mapeo fijo de DatasourceId de LME -> Campos en Firestore
 const MAPA_DATASOURCE_IDS = {
   "1b72897c-6a30-480c-a74a-cfc2faaaff16": "alInt", // Aluminium
   "fc09fcde-6438-4834-9221-98da9ed54eea": "cuInt", // Copper
@@ -22,10 +35,11 @@ const MAPA_DATASOURCE_IDS = {
 
 const TARGET_URL = "https://www.lme.com/metals/non-ferrous";
 
-async function actualizarGeneralDataLME() {
+/**
+ * Ejecuta una sesión limpia de navegador para capturar el JSON de 8 metales
+ */
+async function intentarCapturaLME(numeroIntento) {
   let browser;
-  let exitCode = 0;
-
   try {
     browser = await puppeteer.launch({
       headless: false,
@@ -33,6 +47,7 @@ async function actualizarGeneralDataLME() {
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
         "--window-size=1366,768",
       ],
     });
@@ -42,71 +57,77 @@ async function actualizarGeneralDataLME() {
 
     let json8Metales = null;
 
+    // Escuchar las respuestas de red que dispara automáticamente /metals/non-ferrous
     page.on("response", async (response) => {
       const url = response.url();
-      if (url.includes("metal-block")) {
-        console.log(`Petición metal-block detectada -> Status: ${response.status()}`);
-        if (response.status() === 200) {
-          try {
-            const json = await response.json();
-            if (Array.isArray(json) && json.length === 8) {
-              console.log("¡JSON de 8 metales capturado correctamente!");
-              json8Metales = json;
-            }
-          } catch (e) {
-            // Ignorar respuestas no JSON
+      if (url.includes("metal-block") && response.status() === 200) {
+        try {
+          const json = await response.json();
+          if (Array.isArray(json) && json.length === 8) {
+            console.log("¡JSON de 8 metales capturado correctamente!");
+            json8Metales = json;
           }
-        }
+        } catch (e) {}
       }
     });
 
-    for (let intento = 1; intento <= 3; intento++) {
-      if (json8Metales) break;
+    console.log(`Intento ${numeroIntento}/3: Navegando a ${TARGET_URL} ...`);
+    await page.goto(TARGET_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: 60000,
+    });
 
-      console.log(`Intento ${intento}/3: Cargando ${TARGET_URL} ...`);
-      if (intento === 1) {
-        await page.goto(TARGET_URL, {
-          waitUntil: "domcontentloaded",
-          timeout: 60000,
-        });
-      } else {
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
-      }
+    // Esperar hasta 35 segundos a que Cloudflare resuelva y cargue la tabla
+    for (let seg = 1; seg <= 35; seg++) {
+      if (json8Metales) return json8Metales;
 
-      await new Promise((r) => setTimeout(r, 5000));
-      try {
-        const botonCookies = await page.$("#onetrust-accept-btn-handler");
-        if (botonCookies) {
-          await botonCookies.click();
-          console.log("Banner de cookies aceptado.");
-          await new Promise((r) => setTimeout(r, 2000));
+      const titulo = await page.title().catch(() => "");
+
+      if (titulo.includes("Just a moment") || titulo.includes("Attention Required")) {
+        if (seg % 5 === 0) {
+          console.log(`Esperando verificación de Cloudflare (${seg}s)...`);
+          await page.mouse.move(450 + seg * 2, 290);
         }
-      } catch (e) {}
+      } else if (titulo.includes("Non-ferrous metals")) {
+        // Ya cargó la página real: aceptar cookies y hacer scroll suave para disparar la tabla
+        try {
+          const btnCookies = await page.$("#onetrust-accept-btn-handler");
+          if (btnCookies) await btnCookies.click();
+        } catch (e) {}
 
-      await page.mouse.move(300, 300);
-      await page.evaluate(async () => {
-        window.scrollBy(0, 400);
-        await new Promise((r) => setTimeout(r, 1500));
-        window.scrollBy(0, 700);
-      });
-
-      for (let seg = 0; seg < 20; seg++) {
-        if (json8Metales) break;
-        await new Promise((r) => setTimeout(r, 1000));
+        await page.evaluate(() => window.scrollBy(0, 450));
       }
 
-      if (!json8Metales) {
-        const tituloActual = await page.title().catch(() => "Desconocido");
-        console.log(`Intento ${intento} sin éxito. Título en pantalla: "${tituloActual}"`);
-      }
+      await new Promise((r) => setTimeout(r, 1000));
     }
 
-    if (!json8Metales) {
+    const tituloFinal = await page.title().catch(() => "Desconocido");
+    console.log(`Intento ${numeroIntento} sin éxito. Título final: "${tituloFinal}"`);
+    return null;
+  } finally {
+    if (browser) await browser.close();
+  }
+}
+
+async function actualizarGeneralDataLME() {
+  let exitCode = 0;
+
+  try {
+    let listaCruda = null;
+
+    // Hasta 3 intentos abriendo sesión limpia cada vez si Cloudflare bloquea la sesión
+    for (let intento = 1; intento <= 3; intento++) {
+      listaCruda = await intentarCapturaLME(intento);
+      if (listaCruda) break;
+    }
+
+    if (!listaCruda) {
       throw new Error("No se capturó el JSON de 8 metales tras 3 intentos.");
     }
 
+    // Mapear los 6 metales por DatasourceId
     const metalesMapeados = {};
-    for (const item of json8Metales) {
+    for (const item of listaCruda) {
       const id = (item.DatasourceId || "").toLowerCase();
       const campoFirestore = MAPA_DATASOURCE_IDS[id];
 
@@ -125,6 +146,7 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
+    // Actualizar Firebase Firestore sin afectar otros campos
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -142,9 +164,6 @@ async function actualizarGeneralDataLME() {
     console.error("Error en el proceso:", error);
     exitCode = 1;
   } finally {
-    if (browser) {
-      await browser.close();
-    }
     process.exit(exitCode);
   }
 }
