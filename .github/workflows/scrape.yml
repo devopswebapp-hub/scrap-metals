@@ -2,6 +2,7 @@ name: Actualizar Precios de Metales Diario
 
 on:
   schedule:
+    # 16:33 UTC = 12:33 PM hora de Bolivia (UTC-4), de martes a sábado
     - cron: "33 16 * * 2-6"
   workflow_dispatch:
 
@@ -18,16 +19,13 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Instalar Google Chrome oficial
-        uses: browser-actions/setup-chrome@v1
-
-      - name: Instalar xvfb para pantalla virtual
+      - name: Instalar dependencias de sistema para navegador visual
         run: sudo apt-get update && sudo apt-get install -y xvfb
 
       - name: Instalar dependencias de Node
         run: npm install
 
-      - name: Ejecutar scraper con pantalla virtual y guardar en Firebase
+      - name: Ejecutar scraper Westmetall y guardar en Firebase
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" npm start

@@ -1,13 +1,22 @@
 /**
  * ============================================================================
- * SCRAPER DE METALES NO FERROSOS (LME) CON EVASIÓN TURNSTILE -> FIRESTORE
+ * SCRAPER DE METALES LME (DESDE WESTMETALL) -> FIREBASE FIRESTORE
  * ============================================================================
+ * Objetivo:
+ *  1. Abrir https://www.westmetall.com/en/markdaten.php (sin bloqueo Cloudflare).
+ *  2. Localizar la sección "Official LME-Prices in US Dollar" -> columna "Settlement Kasse".
+ *  3. Extraer los 6 metales: Copper, Tin, Lead, Zinc, Aluminium y Nickel.
+ *  4. Actualizar únicamente sus campos en `generalData` -> `leyMineral` sin
+ *     afectar ni sobrescribir el resto de los campos del documento.
  */
 
 const admin = require("firebase-admin");
-const { connect } = require("puppeteer-real-browser");
+const puppeteer = require("puppeteer-extra");
+const StealthPlugin = require("puppeteer-extra-plugin-stealth");
 
-// Inicializar Firebase Admin
+puppeteer.use(StealthPlugin());
+
+// Inicializar Firebase Admin con el secreto configurado en GitHub Actions
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
@@ -15,52 +24,52 @@ admin.initializeApp({
 
 const db = admin.firestore();
 
-// Mapeo fijo de DatasourceId de LME -> Campos en Firestore
-const MAPA_DATASOURCE_IDS = {
-  "1b72897c-6a30-480c-a74a-cfc2faaaff16": "alInt", // Aluminium
-  "fc09fcde-6438-4834-9221-98da9ed54eea": "cuInt", // Copper
-  "b411edcc-fc99-4da8-ba18-da82b8a5dad4": "znInt", // Zinc
-  "6326cb5f-0770-4ba6-a3b4-871ecf0566f7": "niInt", // Nickel
-  "14f25c1d-fd36-459d-a228-e088180bfb75": "pbInt", // Lead
-  "1dcd0785-8af8-4df3-aae0-084e9a686654": "snInt", // Tin
+// URL oficial de datos de mercado de Westmetall en inglés
+const TARGET_URL = "https://www.westmetall.com/en/markdaten.php";
+
+// Mapeo exacto: Nombre del metal en la tabla de Westmetall -> Campo en Firestore
+const MAPA_METALES_WESTMETALL = {
+  copper: "cuInt",
+  tin: "snInt",
+  lead: "pbInt",
+  zinc: "znInt",
+  aluminium: "alInt",
+  nickel: "niInt",
 };
 
-const TARGET_URL = "https://www.lme.com/metals/non-ferrous";
+/**
+ * Función auxiliar: Limpia el texto numérico de la tabla (ej. "11,946.00" -> 11946)
+ * @param {string} textoCrudo - Cadena extraída de la celda HTML
+ * @returns {number|null}
+ */
+function limpiarPrecio(textoCrudo) {
+  if (!textoCrudo) return null;
+  const limpio = String(textoCrudo).replace(/,/g, "").trim();
+  const numero = parseFloat(limpio);
+  return isNaN(numero) ? null : numero;
+}
 
-async function actualizarGeneralDataLME() {
+/**
+ * Función principal: Extrae los precios Settlement Kasse de Westmetall
+ * y los actualiza en Firestore.
+ */
+async function actualizarMetalesWestmetall() {
   let browser;
   let exitCode = 0;
 
   try {
-    // 1. Conectar usando puppeteer-real-browser con resolución automática de Turnstile
-    const session = await connect({
+    browser = await puppeteer.launch({
       headless: false,
-      turnstile: true, // Resuelve automáticamente el desafío "Just a moment..." de Cloudflare
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
-      customConfig: {},
-      connectOption: {
-        defaultViewport: { width: 1366, height: 768 },
-      },
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--window-size=1366,768",
+      ],
     });
 
-    browser = session.browser;
-    const page = session.page;
-
-    let json8Metales = null;
-
-    // 2. Interceptar el JSON de 8 metales cuando Cloudflare libere la página
-    page.on("response", async (response) => {
-      const url = response.url();
-      if (url.includes("metal-block") && response.status() === 200) {
-        try {
-          const json = await response.json();
-          if (Array.isArray(json) && json.length === 8) {
-            console.log("¡JSON de 8 metales capturado correctamente!");
-            json8Metales = json;
-          }
-        } catch (e) {}
-      }
-    });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 1366, height: 768 });
 
     console.log(`Navegando a ${TARGET_URL} ...`);
     await page.goto(TARGET_URL, {
@@ -68,54 +77,67 @@ async function actualizarGeneralDataLME() {
       timeout: 60000,
     });
 
-    // 3. Esperar hasta 45 segundos a que Turnstile resuelva y carguen los datos
-    for (let seg = 1; seg <= 45; seg++) {
-      if (json8Metales) break;
+    // Esperar a que la tabla de precios LME esté presente en el DOM
+    await page.waitForSelector("table", { timeout: 20000 });
 
-      const titulo = await page.title().catch(() => "");
-      if (seg % 5 === 0) {
-        console.log(`Estado (${seg}s) -> Título: "${titulo}"`);
-      }
+    // Extraer los datos de la primera tabla ("Official LME-Prices in US Dollar")
+    const datosExtraidos = await page.evaluate(() => {
+      const tablas = Array.from(document.querySelectorAll("table"));
+      const resultados = {};
 
-      if (titulo.includes("Non-ferrous metals")) {
-        // Aceptar cookies si aparecen y hacer scroll
-        try {
-          const btnCookies = await page.$("#onetrust-accept-btn-handler");
-          if (btnCookies) await btnCookies.click();
-        } catch (e) {}
+      // Buscamos la tabla que contiene el encabezado "Settlement Kasse"
+      const tablaLME = tablas.find((t) =>
+        (t.innerText || "").includes("Settlement Kasse")
+      );
 
-        await page.evaluate(() => window.scrollBy(0, 400));
-      }
+      if (!tablaLME) return null;
 
-      await new Promise((r) => setTimeout(r, 1000));
-    }
+      const filas = Array.from(tablaLME.querySelectorAll("tr"));
+      for (const fila of filas) {
+        const celdas = Array.from(fila.querySelectorAll("td, th")).map((c) =>
+          c.innerText.trim()
+        );
 
-    if (!json8Metales) {
-      throw new Error("No se capturó el JSON de 8 metales tras 45 segundos.");
-    }
-
-    // 4. Mapear los 6 metales por DatasourceId
-    const metalesMapeados = {};
-    for (const item of json8Metales) {
-      const id = (item.DatasourceId || "").toLowerCase();
-      const campoFirestore = MAPA_DATASOURCE_IDS[id];
-
-      if (campoFirestore && item.Value !== undefined && item.Value !== null) {
-        const numero = parseFloat(String(item.Value).replace(/,/g, ""));
-        if (!isNaN(numero)) {
-          metalesMapeados[campoFirestore] = numero;
+        // Estructura esperada de fila en Westmetall:
+        // celdas[0] = "Copper"
+        // celdas[1] = "11,946.00" (Settlement Kasse / Cash)
+        // celdas[2] = "12,000.00" (3 months)
+        if (celdas.length >= 2) {
+          const nombreMetal = celdas[0].toLowerCase().trim();
+          const precioCash = celdas[1];
+          if (nombreMetal && precioCash) {
+            resultados[nombreMetal] = precioCash;
+          }
         }
       }
+
+      return resultados;
+    });
+
+    if (!datosExtraidos) {
+      throw new Error("No se encontró la tabla 'Settlement Kasse' en Westmetall.");
     }
 
-    const llavesEsperadas = Object.values(MAPA_DATASOURCE_IDS);
+    // Mapear y validar los 6 metales requeridos
+    const metalesMapeados = {};
+    for (const [nombreWeb, campoFirestore] of Object.entries(MAPA_METALES_WESTMETALL)) {
+      const valorCrudo = datosExtraidos[nombreWeb];
+      const valorNumerico = limpiarPrecio(valorCrudo);
+
+      if (valorNumerico !== null && valorNumerico > 0) {
+        metalesMapeados[campoFirestore] = valorNumerico;
+      }
+    }
+
+    const llavesEsperadas = Object.values(MAPA_METALES_WESTMETALL);
     const faltantes = llavesEsperadas.filter((k) => metalesMapeados[k] === undefined);
 
     if (faltantes.length > 0) {
+      console.log("Datos crudos leídos de la tabla:", datosExtraidos);
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
-    // 5. Actualizar Firebase Firestore sin afectar otros campos
+    // Localizar el documento en 'generalData' y actualizar SOLO los 6 campos
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -128,9 +150,9 @@ async function actualizarGeneralDataLME() {
     }
 
     await docRef.update(actualizacionParcial);
-    console.log(`Documento ${docRef.id} actualizado con éxito:`, metalesMapeados);
+    console.log(`Documento ${docRef.id} actualizado con éxito desde Westmetall:`, metalesMapeados);
   } catch (error) {
-    console.error("Error en el proceso:", error);
+    console.error("Error en el proceso de Westmetall:", error);
     exitCode = 1;
   } finally {
     if (browser) await browser.close();
@@ -138,4 +160,4 @@ async function actualizarGeneralDataLME() {
   }
 }
 
-actualizarGeneralDataLME();
+actualizarMetalesWestmetall();
