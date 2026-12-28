@@ -18,8 +18,14 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Instalar dependencias de sistema para navegador visual
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Instalar Google Chrome y xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb wget gnupg
+          wget -q -O - https://google.com | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://google.com stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
 
       - name: Instalar dependencias de Node
         run: npm install

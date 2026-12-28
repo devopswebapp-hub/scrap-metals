@@ -1,21 +1,13 @@
 /**
  * ============================================================================
- * SCRAPER DE METALES NO FERROSOS (LME) -> FIREBASE FIRESTORE
+ * SCRAPER DE METALES NO FERROSOS (LME) CON EVASIÓN TURNSTILE -> FIRESTORE
  * ============================================================================
- * Objetivo:
- *  1. Abrir https://www.lme.com/metals/non-ferrous con Puppeteer Stealth + xvfb.
- *  2. Esperar de forma pasiva a que Cloudflare resuelva "Just a moment..." sin
- *     recargar la página a mitad del desafío.
- *  3. Interceptar automáticamente la respuesta JSON de 8 metales de la página.
- *  4. Actualizar únicamente los 6 metales en `generalData` -> `leyMineral`.
  */
 
 const admin = require("firebase-admin");
-const puppeteer = require("puppeteer-extra");
-const StealthPlugin = require("puppeteer-extra-plugin-stealth");
+const { connect } = require("puppeteer-real-browser");
 
-puppeteer.use(StealthPlugin());
-
+// Inicializar Firebase Admin
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
@@ -35,29 +27,28 @@ const MAPA_DATASOURCE_IDS = {
 
 const TARGET_URL = "https://www.lme.com/metals/non-ferrous";
 
-/**
- * Ejecuta una sesión limpia de navegador para capturar el JSON de 8 metales
- */
-async function intentarCapturaLME(numeroIntento) {
+async function actualizarGeneralDataLME() {
   let browser;
+  let exitCode = 0;
+
   try {
-    browser = await puppeteer.launch({
+    // 1. Conectar usando puppeteer-real-browser con resolución automática de Turnstile
+    const session = await connect({
       headless: false,
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-blink-features=AutomationControlled",
-        "--window-size=1366,768",
-      ],
+      turnstile: true, // Resuelve automáticamente el desafío "Just a moment..." de Cloudflare
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      customConfig: {},
+      connectOption: {
+        defaultViewport: { width: 1366, height: 768 },
+      },
     });
 
-    const page = await browser.newPage();
-    await page.setViewport({ width: 1366, height: 768 });
+    browser = session.browser;
+    const page = session.page;
 
     let json8Metales = null;
 
-    // Escuchar las respuestas de red que dispara automáticamente /metals/non-ferrous
+    // 2. Interceptar el JSON de 8 metales cuando Cloudflare libere la página
     page.on("response", async (response) => {
       const url = response.url();
       if (url.includes("metal-block") && response.status() === 200) {
@@ -71,63 +62,41 @@ async function intentarCapturaLME(numeroIntento) {
       }
     });
 
-    console.log(`Intento ${numeroIntento}/3: Navegando a ${TARGET_URL} ...`);
+    console.log(`Navegando a ${TARGET_URL} ...`);
     await page.goto(TARGET_URL, {
       waitUntil: "domcontentloaded",
       timeout: 60000,
     });
 
-    // Esperar hasta 35 segundos a que Cloudflare resuelva y cargue la tabla
-    for (let seg = 1; seg <= 35; seg++) {
-      if (json8Metales) return json8Metales;
+    // 3. Esperar hasta 45 segundos a que Turnstile resuelva y carguen los datos
+    for (let seg = 1; seg <= 45; seg++) {
+      if (json8Metales) break;
 
       const titulo = await page.title().catch(() => "");
+      if (seg % 5 === 0) {
+        console.log(`Estado (${seg}s) -> Título: "${titulo}"`);
+      }
 
-      if (titulo.includes("Just a moment") || titulo.includes("Attention Required")) {
-        if (seg % 5 === 0) {
-          console.log(`Esperando verificación de Cloudflare (${seg}s)...`);
-          await page.mouse.move(450 + seg * 2, 290);
-        }
-      } else if (titulo.includes("Non-ferrous metals")) {
-        // Ya cargó la página real: aceptar cookies y hacer scroll suave para disparar la tabla
+      if (titulo.includes("Non-ferrous metals")) {
+        // Aceptar cookies si aparecen y hacer scroll
         try {
           const btnCookies = await page.$("#onetrust-accept-btn-handler");
           if (btnCookies) await btnCookies.click();
         } catch (e) {}
 
-        await page.evaluate(() => window.scrollBy(0, 450));
+        await page.evaluate(() => window.scrollBy(0, 400));
       }
 
       await new Promise((r) => setTimeout(r, 1000));
     }
 
-    const tituloFinal = await page.title().catch(() => "Desconocido");
-    console.log(`Intento ${numeroIntento} sin éxito. Título final: "${tituloFinal}"`);
-    return null;
-  } finally {
-    if (browser) await browser.close();
-  }
-}
-
-async function actualizarGeneralDataLME() {
-  let exitCode = 0;
-
-  try {
-    let listaCruda = null;
-
-    // Hasta 3 intentos abriendo sesión limpia cada vez si Cloudflare bloquea la sesión
-    for (let intento = 1; intento <= 3; intento++) {
-      listaCruda = await intentarCapturaLME(intento);
-      if (listaCruda) break;
+    if (!json8Metales) {
+      throw new Error("No se capturó el JSON de 8 metales tras 45 segundos.");
     }
 
-    if (!listaCruda) {
-      throw new Error("No se capturó el JSON de 8 metales tras 3 intentos.");
-    }
-
-    // Mapear los 6 metales por DatasourceId
+    // 4. Mapear los 6 metales por DatasourceId
     const metalesMapeados = {};
-    for (const item of listaCruda) {
+    for (const item of json8Metales) {
       const id = (item.DatasourceId || "").toLowerCase();
       const campoFirestore = MAPA_DATASOURCE_IDS[id];
 
@@ -146,7 +115,7 @@ async function actualizarGeneralDataLME() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
-    // Actualizar Firebase Firestore sin afectar otros campos
+    // 5. Actualizar Firebase Firestore sin afectar otros campos
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
@@ -164,6 +133,7 @@ async function actualizarGeneralDataLME() {
     console.error("Error en el proceso:", error);
     exitCode = 1;
   } finally {
+    if (browser) await browser.close();
     process.exit(exitCode);
   }
 }
