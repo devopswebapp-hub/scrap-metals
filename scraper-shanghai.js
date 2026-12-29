@@ -4,36 +4,31 @@
  * ============================================================================
  * Objetivo:
  *  1. Abrir https://www.metal.com/antimony mediante Puppeteer Stealth y xvfb.
- *  2. Evadir bloqueos anti-bot y cerrar banners de cookies o modales de login.
- *  3. Leer directamente del HTML renderizado la cabecera pública de antimonio:
- *     "Antimony / China Antimony 99.70% Sb min" -> "12,096.06 USD/tonne".
- *  4. Actualizar únicamente el campo `leyMineral.sbInt` en `generalData` sin
- *     afectar ni sobrescribir el resto de los campos del documento.
+ *  2. Cerrar banners de cookies o modales de inicio de sesión.
+ *  3. Esperar de forma activa (hasta 25s por intento) a que React cargue los dígitos
+ *     numéricos del precio junto a "USD/tonne" en la cabecera pública.
+ *  4. Actualizar únicamente el campo `leyMineral.sbInt` en `generalData`.
  */
 
 const admin = require("firebase-admin");
 const puppeteer = require("puppeteer-extra");
 const StealthPlugin = require("puppeteer-extra-plugin-stealth");
 
-// Activamos el plugin Stealth para evitar bloqueos de detección automatizada
 puppeteer.use(StealthPlugin());
 
-// Inicializar Firebase Admin usando el secreto almacenado en GitHub Actions
+// Inicializar Firebase Admin con el secreto configurado en GitHub Actions
 const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
 admin.initializeApp({
   credential: admin.credential.cert(serviceAccount),
 });
 
 const db = admin.firestore();
-
-// URL pública exacta de Antimonio en Shanghai Metals Market
 const TARGET_URL = "https://www.metal.com/antimony";
 
 /**
- * Función auxiliar: Limpia cadenas numéricas extraídas del HTML
- * Ejemplo: "12,096.06" -> 12096.06
- * @param {string} textoCrudo - Texto extraído del DOM
- * @returns {number|null} - Número flotante limpio o null si no es válido
+ * Limpia cadenas numéricas extraídas del HTML (ej. "12,139.04" -> 12139.04)
+ * @param {string} textoCrudo
+ * @returns {number|null}
  */
 function limpiarPrecioNumerico(textoCrudo) {
   if (!textoCrudo) return null;
@@ -43,14 +38,12 @@ function limpiarPrecioNumerico(textoCrudo) {
 }
 
 /**
- * Función auxiliar: Cierra banners de cookies y elimina ventanas emergentes (modales)
- * de inicio de sesión o suscripción que SMM superpone en pantalla.
- * @param {import('puppeteer').Page} page - Página activa de Puppeteer
+ * Cierra banners de cookies y elimina ventanas emergentes (modales)
+ * @param {import('puppeteer').Page} page
  */
 async function gestionarCookiesYModales(page) {
   try {
     await page.evaluate(() => {
-      // 1. Hacer clic en botones conocidos de cierre de cookies o modales
       const selectoresCierre = [
         "#onetrust-accept-btn-handler",
         "[class*='cookie'] button",
@@ -59,31 +52,23 @@ async function gestionarCookiesYModales(page) {
         "button[aria-label='Close']",
         "[class*='modal'] [class*='close']",
       ];
-
       for (const selector of selectoresCierre) {
         const boton = document.querySelector(selector);
         if (boton) boton.click();
       }
-
-      // 2. Eliminar del DOM cualquier capa oscura (overlay) que bloquee el contenido
       const overlays = document.querySelectorAll(".ant-modal-wrap, .ant-modal-mask");
       overlays.forEach((capa) => capa.remove());
     });
   } catch (error) {
-    // Si no existen banners o modales, continuamos sin interrumpir la ejecución
+    // Continuar si no hay modales
   }
 }
 
-/**
- * Función principal: Navega a SMM, extrae el precio por tonelada del HTML
- * y actualiza exclusivamente `leyMineral.sbInt` en Firestore.
- */
 async function actualizarAntimonioShanghai() {
   let browser;
   let exitCode = 0;
 
   try {
-    // 1. Lanzar navegador en modo visual (funciona con xvfb-run en Linux/GitHub Actions)
     browser = await puppeteer.launch({
       headless: false,
       args: [
@@ -97,108 +82,103 @@ async function actualizarAntimonioShanghai() {
     const page = await browser.newPage();
     await page.setViewport({ width: 1366, height: 768 });
 
-    // Establecer User-Agent de navegador de escritorio estándar para evitar rechazos
     await page.setUserAgent(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     );
 
     let precioAntimonioUSD = null;
 
-    // 2. Bucle de seguridad con hasta 3 intentos (carga inicial + recargas si hay demora)
+    // Bucle con hasta 3 intentos
     for (let intento = 1; intento <= 3; intento++) {
       if (precioAntimonioUSD !== null) break;
 
       console.log(`Intento ${intento}/3: Cargando ${TARGET_URL} ...`);
       if (intento === 1) {
         await page.goto(TARGET_URL, {
-          waitUntil: "domcontentloaded",
+          waitUntil: "networkidle2",
           timeout: 60000,
         });
       } else {
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 });
+        await page.reload({ waitUntil: "networkidle2", timeout: 60000 });
       }
 
-      // Esperamos 6 segundos a que React/Next.js renderice los datos de cabecera en el HTML
-      await new Promise((r) => setTimeout(r, 6000));
-
-      // 3. Limpiar cookies y modales emergentes
       await gestionarCookiesYModales(page);
       await page.mouse.move(400, 300);
 
-      // 4. Extraer directamente del HTML renderizado el precio de "China Antimony 99.70% Sb min"
-      const resultadoHtml = await page.evaluate(() => {
-        const textoCompleto = document.body.innerText || "";
+      // Espera activa de hasta 25 segundos verificando cada segundo si ya aparecieron los dígitos junto a USD/tonne
+      for (let seg = 1; seg <= 25; seg++) {
+        await gestionarCookiesYModales(page);
 
-        // Patrón principal: Busca "China Antimony 99.70% Sb min" seguido del precio antes de "USD/tonne"
-        // Ejemplo real en HTML:
-        // Antimony / China Antimony 99.70% Sb min
-        // 12,096.06 USD/tonne+2.35 0.02%
-        const matchExacto = textoCompleto.match(
-          /China Antimony 99\.70% Sb min[\s\S]{0,120}?([\d,]+\.\d{2})\s*USD\/tonne/i
-        );
-        if (matchExacto && matchExacto[1]) {
-          return {
-            metodo: "Cabecera HTML exacta (China Antimony 99.70% Sb min)",
-            valorCrudo: matchExacto[1],
-          };
-        }
+        const resultadoHtml = await page.evaluate(() => {
+          const textoCompleto = document.body.innerText || "";
 
-        // Patrón secundario: Busca cualquier bloque superior con "Antimony" y "USD/tonne"
-        const matchRespaldo = textoCompleto.match(
-          /Antimony[\s\S]{0,150}?([\d,]+\.\d{2})\s*USD\/tonne/i
-        );
-        if (matchRespaldo && matchRespaldo[1]) {
-          return {
-            metodo: "Cabecera HTML general (Antimony USD/tonne)",
-            valorCrudo: matchRespaldo[1],
-          };
-        }
-
-        // Si no se encuentra, devolvemos líneas clave para diagnosticar en los logs
-        const lineasDebug = textoCompleto
-          .split("\n")
-          .filter((l) => l.includes("Antimony") || l.includes("USD/tonne"))
-          .slice(0, 6);
-
-        return { debug: lineasDebug };
-      });
-
-      if (resultadoHtml && resultadoHtml.valorCrudo) {
-        const valorLimpio = limpiarPrecioNumerico(resultadoHtml.valorCrudo);
-
-        // Validamos que el precio esté dentro de un rango lógico para el antimonio (USD/tn)
-        if (valorLimpio !== null && valorLimpio > 1000 && valorLimpio < 100000) {
-          precioAntimonioUSD = valorLimpio;
-          console.log(
-            `¡Dato capturado! (${resultadoHtml.metodo}) -> ${precioAntimonioUSD} USD/tonne`
+          // Patrón 1: Busca "China Antimony 99.70% Sb min" seguido de un número con decimales antes de "USD/tonne"
+          const matchExacto = textoCompleto.match(
+            /China Antimony 99\.70% Sb min[\s\S]{0,120}?([\d,]+\.\d+)\s*USD\/tonne/i
           );
-          break;
-        }
-      }
+          if (matchExacto && matchExacto[1]) {
+            return {
+              metodo: "Cabecera HTML exacta (China Antimony 99.70% Sb min)",
+              valorCrudo: matchExacto[1],
+            };
+          }
 
-      const tituloPagina = await page.title().catch(() => "Desconocido");
-      console.log(`Intento ${intento} sin éxito. Título actual: "${tituloPagina}"`);
-      if (resultadoHtml && resultadoHtml.debug) {
-        console.log("Líneas detectadas en HTML:", resultadoHtml.debug);
+          // Patrón 2: Busca cualquier bloque superior con "Antimony" y número antes de "USD/tonne"
+          const matchRespaldo = textoCompleto.match(
+            /Antimony[\s\S]{0,150}?([\d,]+\.\d+)\s*USD\/tonne/i
+          );
+          if (matchRespaldo && matchRespaldo[1]) {
+            return {
+              metodo: "Cabecera HTML general (Antimony USD/tonne)",
+              valorCrudo: matchRespaldo[1],
+            };
+          }
+
+          // Devolver fragmento alrededor de "China Antimony 99.70% Sb min" para diagnóstico
+          const idx = textoCompleto.indexOf("China Antimony 99.70% Sb min");
+          const fragmento =
+            idx !== -1
+              ? textoCompleto.substring(idx, idx + 140).replace(/\n+/g, " | ")
+              : "No encontrado en DOM";
+
+          return { fragmento };
+        });
+
+        if (resultadoHtml && resultadoHtml.valorCrudo) {
+          const valorLimpio = limpiarPrecioNumerico(resultadoHtml.valorCrudo);
+          if (valorLimpio !== null && valorLimpio > 1000 && valorLimpio < 100000) {
+            precioAntimonioUSD = valorLimpio;
+            console.log(
+              `¡Dato capturado en el segundo ${seg}! (${resultadoHtml.metodo}) -> ${precioAntimonioUSD} USD/tonne`
+            );
+            break;
+          }
+        }
+
+        // Si llegamos al segundo 25 sin éxito, imprimimos exactamente qué texto hay alrededor de la cabecera
+        if (seg === 25) {
+          console.log(
+            `Intento ${intento} agotado. Texto en cabecera: "${resultadoHtml.fragmento}"`
+          );
+        }
+
+        await new Promise((r) => setTimeout(r, 1000));
       }
     }
 
-    // Validación de seguridad: si tras 3 intentos no hay precio, abortamos sin tocar Firestore
     if (precioAntimonioUSD === null) {
       throw new Error(
         "No se pudo extraer el precio HTML de 'China Antimony 99.70% Sb min' tras 3 intentos."
       );
     }
 
-    // 5. Localizar documento en 'generalData' y actualizar SOLO 'leyMineral.sbInt'
+    // Actualizar únicamente `leyMineral.sbInt` en la colección `generalData`
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
     }
 
     const docRef = snapshot.docs[0].ref;
-
-    // Usamos notación de puntos ("leyMineral.sbInt") para no modificar ni borrar otros campos
     await docRef.update({
       "leyMineral.sbInt": Number(precioAntimonioUSD),
     });
@@ -210,7 +190,6 @@ async function actualizarAntimonioShanghai() {
     console.error("Error en el proceso de Shanghai (SMM):", error);
     exitCode = 1;
   } finally {
-    // 6. Cierre limpio del navegador antes de terminar el proceso en GitHub Actions
     if (browser) {
       await browser.close();
     }
@@ -218,5 +197,4 @@ async function actualizarAntimonioShanghai() {
   }
 }
 
-// Ejecutar el scraper
 actualizarAntimonioShanghai();
