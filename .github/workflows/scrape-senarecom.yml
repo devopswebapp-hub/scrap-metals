@@ -1,0 +1,43 @@
+# Nombre visible en la pestaña "Actions" de GitHub
+name: Actualizar Cotizaciones Quincenales SENARECOM
+
+on:
+  # Programación automática:
+  # SENARECOM actualiza sus cotizaciones cada quincena (días 1 y 16 de cada mes).
+  # Se programa los días 1, 2, 16 y 17 a las 16:38 UTC (12:38 PM hora de Bolivia)
+  # para cubrir posibles fines de semana cuando cambie la quincena.
+  schedule:
+    - cron: "38 16 1,2,16,17 * *"
+
+  # Permite ejecutarlo manualmente en cualquier momento con el botón "Run workflow"
+  workflow_dispatch:
+
+jobs:
+  scraper-senarecom:
+    # Servidor virtual Ubuntu donde correrá el script
+    runs-on: ubuntu-latest
+
+    steps:
+      # Paso 1: Descargar los archivos del repositorio
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v5
+
+      # Paso 2: Configurar entorno Node.js 24
+      - name: Configurar Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      # Paso 3: Instalar xvfb para ejecutar Chrome en pantalla virtual sin bloqueos
+      - name: Instalar dependencias de sistema para navegador visual
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+
+      # Paso 4: Instalar las dependencias definidas en package.json
+      - name: Instalar dependencias de Node
+        run: npm install
+
+      # Paso 5: Ejecutar scraper-senarecom.js con el secreto de Firebase
+      - name: Ejecutar scraper SENARECOM y guardar en Firebase
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: xvfb-run --auto-servernum --server-args="-screen 0 1366x768x24" node scraper-senarecom.js

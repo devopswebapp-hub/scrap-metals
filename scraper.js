@@ -4,10 +4,10 @@
  * ============================================================================
  * Objetivo:
  *  1. Abrir https://www.westmetall.com/en/markdaten.php (sin bloqueo Cloudflare).
- *  2. Localizar la sección "Official LME-Prices in US Dollar" -> columna "Settlement Kasse".
- *  3. Extraer los 6 metales: Copper, Tin, Lead, Zinc, Aluminium y Nickel.
- *  4. Actualizar únicamente sus campos en `generalData` -> `leyMineral` sin
- *     afectar ni sobrescribir el resto de los campos del documento.
+ *  2. Leer la columna "Settlement Kasse" de "Official LME-Prices in US Dollar".
+ *  3. Si es día feriado en Londres y la tabla muestra "-", conservar los valores
+ *     actuales en Firebase y finalizar sin error (check verde).
+ *  4. Si hay precios válidos, actualizar únicamente `generalData` -> `leyMineral`.
  */
 
 const admin = require("firebase-admin");
@@ -23,11 +23,9 @@ admin.initializeApp({
 });
 
 const db = admin.firestore();
-
-// URL oficial de datos de mercado de Westmetall en inglés
 const TARGET_URL = "https://www.westmetall.com/en/markdaten.php";
 
-// Mapeo exacto: Nombre del metal en la tabla de Westmetall -> Campo en Firestore
+// Mapeo exacto: Nombre del metal en Westmetall -> Campo en Firestore
 const MAPA_METALES_WESTMETALL = {
   copper: "cuInt",
   tin: "snInt",
@@ -38,21 +36,19 @@ const MAPA_METALES_WESTMETALL = {
 };
 
 /**
- * Función auxiliar: Limpia el texto numérico de la tabla (ej. "11,946.00" -> 11946)
- * @param {string} textoCrudo - Cadena extraída de la celda HTML
- * @returns {number|null}
+ * Limpia el texto numérico de la tabla (ej. "11,946.00" -> 11946)
+ * Devuelve null si el valor es "-" (día feriado / mercado cerrado).
  */
 function limpiarPrecio(textoCrudo) {
   if (!textoCrudo) return null;
-  const limpio = String(textoCrudo).replace(/,/g, "").trim();
+  const texto = String(textoCrudo).trim();
+  if (texto === "-" || texto === "" || texto === "n.a.") return null;
+
+  const limpio = texto.replace(/,/g, "");
   const numero = parseFloat(limpio);
   return isNaN(numero) ? null : numero;
 }
 
-/**
- * Función principal: Extrae los precios Settlement Kasse de Westmetall
- * y los actualiza en Firestore.
- */
 async function actualizarMetalesWestmetall() {
   let browser;
   let exitCode = 0;
@@ -77,15 +73,12 @@ async function actualizarMetalesWestmetall() {
       timeout: 60000,
     });
 
-    // Esperar a que la tabla de precios LME esté presente en el DOM
     await page.waitForSelector("table", { timeout: 20000 });
 
-    // Extraer los datos de la primera tabla ("Official LME-Prices in US Dollar")
     const datosExtraidos = await page.evaluate(() => {
       const tablas = Array.from(document.querySelectorAll("table"));
       const resultados = {};
 
-      // Buscamos la tabla que contiene el encabezado "Settlement Kasse"
       const tablaLME = tablas.find((t) =>
         (t.innerText || "").includes("Settlement Kasse")
       );
@@ -98,10 +91,6 @@ async function actualizarMetalesWestmetall() {
           c.innerText.trim()
         );
 
-        // Estructura esperada de fila en Westmetall:
-        // celdas[0] = "Copper"
-        // celdas[1] = "11,946.00" (Settlement Kasse / Cash)
-        // celdas[2] = "12,000.00" (3 months)
         if (celdas.length >= 2) {
           const nombreMetal = celdas[0].toLowerCase().trim();
           const precioCash = celdas[1];
@@ -116,6 +105,19 @@ async function actualizarMetalesWestmetall() {
 
     if (!datosExtraidos) {
       throw new Error("No se encontró la tabla 'Settlement Kasse' en Westmetall.");
+    }
+
+    // Verificar si todos los metales vienen con "-" (día feriado en la LME)
+    const valoresCrudos = Object.keys(MAPA_METALES_WESTMETALL).map(
+      (k) => datosExtraidos[k]
+    );
+    const esDiaFeriado = valoresCrudos.every((v) => v === "-");
+
+    if (esDiaFeriado) {
+      console.log(
+        `Aviso: La tabla de Westmetall muestra "-" para la fecha (${datosExtraidos["official lme-prices in us dollar"] || "feriado"}). La LME estuvo cerrada; se conservan los últimos precios vigentes en Firestore.`
+      );
+      return; // Sale limpiamente con exitCode = 0 (check verde en GitHub Actions)
     }
 
     // Mapear y validar los 6 metales requeridos
@@ -137,7 +139,7 @@ async function actualizarMetalesWestmetall() {
       throw new Error(`Faltaron metales por mapear: ${faltantes.join(", ")}`);
     }
 
-    // Localizar el documento en 'generalData' y actualizar SOLO los 6 campos
+    // Actualizar Firebase Firestore sin afectar otros campos
     const snapshot = await db.collection("generalData").limit(1).get();
     if (snapshot.empty) {
       throw new Error("No se encontró ningún documento en la colección 'generalData'.");
